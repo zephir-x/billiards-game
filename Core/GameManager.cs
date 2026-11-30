@@ -31,7 +31,7 @@ namespace BilliardsGame.Core
         public IPlayer Player2 => _player2;
 
         /// <inheritdoc />
-        public float RemainingTurnTime { get; private set; } = 30.0f;
+        public float RemainingTurnTime { get; private set; } = 15.0f;
         
         /// <inheritdoc />
         public string NotificationMessage { get; private set; } = "";
@@ -56,6 +56,9 @@ namespace BilliardsGame.Core
         
         /// <inheritdoc />
         public event Action<NotificationType>? OnNotificationEvent;
+
+        /// <inheritdoc />
+        public event Action? OnStateTransition;
 
         // Decoupled sub-system references injected via primary constraints.
         private readonly IPhysicsEngine _physicsEngine;
@@ -92,7 +95,7 @@ namespace BilliardsGame.Core
 
             CurrentState = GameState.Menu;
             ActivePlayer = _player1;
-            RemainingTurnTime = 30.0f;
+            RemainingTurnTime = 15.0f;
         }
 
         /// <summary>
@@ -121,10 +124,11 @@ namespace BilliardsGame.Core
             NotificationMessage = "";
             NotificationTimer = 0f;
             TargetPocket = null;
-            RemainingTurnTime = 30.0f;
+            RemainingTurnTime = 15.0f;
             
             ActivePlayer = _player1;
             SetTurnState();
+            OnStateTransition?.Invoke();
         }
 
         /// <inheritdoc />
@@ -133,8 +137,9 @@ namespace BilliardsGame.Core
             // Switch pointer targets forcing sequential player operations resolving legal turnovers.
             TargetPocket = null;
             ActivePlayer = ActivePlayer == _player1 ? _player2 : _player1;
-            RemainingTurnTime = 30.0f;
+            RemainingTurnTime = 15.0f;
             SetTurnState();
+            OnStateTransition?.Invoke();
         }
 
         /// <summary>
@@ -143,7 +148,7 @@ namespace BilliardsGame.Core
         /// </summary>
         private void SetTurnState()
         {
-            RemainingTurnTime = 30.0f;
+            RemainingTurnTime = 15.0f;
             if (ActivePlayer.Score == 7)
             {
                 TargetPocket = null;
@@ -202,8 +207,10 @@ namespace BilliardsGame.Core
             if (CurrentState == GameState.CallingPocket)
             {
                 TargetPocket = pocket;
+                _cueController.ResetCharge();
                 CurrentState = GameState.PlayerTurn;
-                RemainingTurnTime = 30.0f;
+                RemainingTurnTime = 15.0f;
+                OnStateTransition?.Invoke();
             }
         }
 
@@ -213,8 +220,9 @@ namespace BilliardsGame.Core
             if (CurrentState == GameState.BallInHand && IsValidCueBallPlacement(position))
             {
                 OnPlaceCueBall?.Invoke(position);
-                RemainingTurnTime = 30.0f;
+                RemainingTurnTime = 15.0f;
                 SetTurnState();
+                OnStateTransition?.Invoke();
             }
         }
 
@@ -246,11 +254,12 @@ namespace BilliardsGame.Core
             TargetPocket = null;
             ActivePlayer = ActivePlayer == _player1 ? _player2 : _player1;
             CurrentState = GameState.BallInHand;
-            RemainingTurnTime = 30.0f;
+            RemainingTurnTime = 15.0f;
+            OnStateTransition?.Invoke();
         }
 
         /// <inheritdoc />
-        public void UpdateLogic(float deltaTime)
+        public void UpdateLogic(float deltaTime, bool isAuthoritative = true)
         {
             // Actively tick active UI banners completely decoupled from rendering pipeline frame-rates.
             if (NotificationTimer > 0f)
@@ -259,16 +268,26 @@ namespace BilliardsGame.Core
                 if (NotificationTimer <= 0f) NotificationMessage = "";
             }
 
-            // Turn Countdown Timer: active strictly in decision/aiming states
-            if (CurrentState == GameState.PlayerTurn || CurrentState == GameState.ChargingShot || CurrentState == GameState.BallInHand)
+            // Smoothly decrement turn countdown timer frame-by-frame on BOTH host and client
+            // so the timer displays at a silky 60fps instead of chopping on periodic packets.
+            if (CurrentState == GameState.PlayerTurn || CurrentState == GameState.ChargingShot || CurrentState == GameState.BallInHand || CurrentState == GameState.CallingPocket)
             {
                 RemainingTurnTime -= deltaTime;
                 if (RemainingTurnTime <= 0f)
                 {
                     RemainingTurnTime = 0f;
-                    HandleTimeout();
-                    return;
+                    if (isAuthoritative)
+                    {
+                        HandleTimeout();
+                        return;
+                    }
                 }
+            }
+
+            // In non-authoritative client mode, all referee evaluations and state transitions are suppressed.
+            if (!isAuthoritative)
+            {
+                return;
             }
 
             // Core State Machine matching explicitly determined active game lifecycle sequential phases
@@ -280,13 +299,14 @@ namespace BilliardsGame.Core
                 case GameState.CallingPocket:
                 {
                     // Waits specifically for a valid pocket designation acknowledging Match Point.
-                    if (_inputProvider.WasLeftMousePressed)
+                    if (_inputProvider.WasLeftMousePressed || _inputProvider.WasLeftMouseReleased)
                     {
                         var mousePos = _inputProvider.MouseWorldPosition;
                         var pockets = _physicsEngine.GetPockets();
                         foreach (var pocket in pockets)
                         {
-                            if ((pocket.Position - mousePos).LengthSquared() < pocket.Radius * pocket.Radius)
+                            float clickRadius = MathF.Max(pocket.Radius * 1.85f, 45f);
+                            if ((pocket.Position - mousePos).LengthSquared() <= clickRadius * clickRadius)
                             {
                                 SelectTargetPocket(pocket);
                                 break;
@@ -322,6 +342,7 @@ namespace BilliardsGame.Core
                     if (_inputProvider.WasLeftMousePressed)
                     {
                         CurrentState = GameState.ChargingShot;
+                        OnStateTransition?.Invoke();
                     }
                     break;
                 }
@@ -340,7 +361,13 @@ namespace BilliardsGame.Core
 
                     var cueBall = GetCueBall();
 
-                    if (!_cueController.IsOverheated)
+                    if (_cueController.IsOverheated)
+                    {
+                        // Obligatory penalty cooling: mouse release does NOT execute a shot, and does NOT bypass cooldown.
+                        // The cue stick slowly retracts its power back to 0.0 over time via UpdateOverheat until Power reaches 0.
+                        break;
+                    }
+                    else
                     {
                         if (_inputProvider.IsLeftMouseDown)
                         {
@@ -357,7 +384,7 @@ namespace BilliardsGame.Core
                         {
                             _physicsEngine.ResetStrokeData();
 
-                            if (cueBall != null)
+                            if (cueBall != null && _cueController.Power > 0f)
                             {
                                 _cueController.ExecuteShot(cueBall);
                             }
@@ -369,6 +396,7 @@ namespace BilliardsGame.Core
                                 .ToList();
 
                             CurrentState = GameState.SimulatingBalls;
+                            OnStateTransition?.Invoke();
                         }
                     }
                     break;
@@ -477,10 +505,12 @@ namespace BilliardsGame.Core
                                 TargetPocket = null;
                                 ActivePlayer = ActivePlayer == _player1 ? _player2 : _player1;
                                 CurrentState = GameState.BallInHand;
-                                RemainingTurnTime = 30.0f;
+                                RemainingTurnTime = 15.0f;
+                                OnStateTransition?.Invoke();
                                 break;
                             case RuleResult.Continue:
                                 SetTurnState();
+                                OnStateTransition?.Invoke();
                                 break;
                             case RuleResult.TurnLost:
                                 EndTurn();
@@ -488,12 +518,14 @@ namespace BilliardsGame.Core
                             case RuleResult.GameOverWin:
                                 Winner = ActivePlayer;
                                 CurrentState = GameState.GameOver;
-                                OnGameOver?.Invoke(); 
+                                OnGameOver?.Invoke();
+                                OnStateTransition?.Invoke();
                                 break;
                             case RuleResult.GameOverLose:
                                 Winner = ActivePlayer == _player1 ? _player2 : _player1;
                                 CurrentState = GameState.GameOver;
-                                OnGameOver?.Invoke(); 
+                                OnGameOver?.Invoke();
+                                OnStateTransition?.Invoke();
                                 break;
                         }
                     }
@@ -502,6 +534,128 @@ namespace BilliardsGame.Core
                 
                 case GameState.GameOver:
                     break;
+            }
+        }
+
+        /// <inheritdoc />
+        public void ResetToMenu()
+        {
+            CurrentState = GameState.Menu;
+            RemainingTurnTime = 15.0f;
+            NotificationMessage = string.Empty;
+            NotificationTimer = 0f;
+            TargetPocket = null;
+            Winner = null;
+            _cueController.ResetCharge();
+            OnStateTransition?.Invoke();
+        }
+
+        /// <inheritdoc />
+        public void ConcludeMatchByForfeit(int winnerPlayerId, string reason)
+        {
+            Winner = (winnerPlayerId == 1) ? _player1 : _player2;
+            CurrentState = GameState.GameOver;
+            _cueController.ResetCharge();
+            NotificationMessage = reason;
+            NotificationType = NotificationType.Info;
+            NotificationTimer = 5.0f;
+            OnGameOver?.Invoke();
+            OnStateTransition?.Invoke();
+        }
+
+        /// <inheritdoc />
+        public void ExecuteRemoteShot(Vector2 impulse, float power)
+        {
+            var cueBall = GetCueBall();
+            if (cueBall != null)
+            {
+                _physicsEngine.ResetStrokeData();
+                cueBall.ApplyImpulse(impulse);
+                _cueController.ResetCharge();
+                var prev_bodies = _physicsEngine.GetBodies();
+                _ballsAtStartOfTurn = (prev_bodies != null ? prev_bodies : Array.Empty<IPhysicsBody>())
+                    .OfType<ICircleBody>()
+                    .ToList();
+                CurrentState = GameState.SimulatingBalls;
+                OnStateTransition?.Invoke();
+            }
+        }
+
+        /// <inheritdoc />
+        public void ApplyAuthoritativeState(
+            GameState state,
+            int activePlayerId,
+            int p1Score,
+            int p2Score,
+            BallType? p1Type,
+            BallType? p2Type,
+            float remainingTurnTime,
+            string notification,
+            NotificationType notificationType,
+            int? winnerId,
+            int? targetPocketIndex = null)
+        {
+            bool transitioningToGameOver = (state == GameState.GameOver && CurrentState != GameState.GameOver);
+
+            CurrentState = state;
+            ActivePlayer = (activePlayerId == 1) ? _player1 : _player2;
+            _player1.Score = p1Score;
+            _player2.Score = p2Score;
+            _player1.AssignedType = p1Type;
+            _player2.AssignedType = p2Type;
+            RemainingTurnTime = remainingTurnTime;
+
+            if (targetPocketIndex.HasValue && targetPocketIndex.Value >= 0)
+            {
+                var pockets = _physicsEngine.GetPockets()?.ToList();
+                if (pockets != null && targetPocketIndex.Value < pockets.Count)
+                {
+                    TargetPocket = pockets[targetPocketIndex.Value];
+                }
+                else
+                {
+                    TargetPocket = null;
+                }
+            }
+            else
+            {
+                TargetPocket = null;
+            }
+
+            if (!string.IsNullOrEmpty(notification))
+            {
+                // Protect local match start banners from being overwritten by remote peer's banner
+                if (!notification.StartsWith("MATCH STARTED", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool isNewMessage = !string.Equals(NotificationMessage, notification, StringComparison.Ordinal);
+                    if (isNewMessage)
+                    {
+                        NotificationMessage = notification;
+                        NotificationType = notificationType;
+                        NotificationTimer = 3.0f;
+                        OnNotificationEvent?.Invoke(notificationType);
+                    }
+                }
+            }
+            else
+            {
+                // When host clears notification (empty string), clear it on client as well,
+                // unless client is currently displaying local MATCH STARTED notification.
+                if (!NotificationMessage.StartsWith("MATCH STARTED", StringComparison.OrdinalIgnoreCase))
+                {
+                    NotificationMessage = string.Empty;
+                    NotificationTimer = 0f;
+                }
+            }
+
+            if (winnerId.HasValue)
+            {
+                Winner = (winnerId.Value == 1) ? _player1 : _player2;
+                if (transitioningToGameOver)
+                {
+                    OnGameOver?.Invoke();
+                    OnStateTransition?.Invoke();
+                }
             }
         }
 

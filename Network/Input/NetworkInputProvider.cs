@@ -16,6 +16,7 @@ namespace BilliardsGame.Network.Input
         private readonly IInputProvider _localInputProvider;
         private readonly INetworkService _networkService;
         private readonly Func<int> _activePlayerIdProvider;
+        private readonly Action _onForceResetCue;
 
         // Remote aim and placement coordinates received across network stream.
         private Vector2 _remoteMousePosition = Vector2.Zero;
@@ -28,19 +29,27 @@ namespace BilliardsGame.Network.Input
         private const float AimSyncInterval = 1f / 60f; // 60Hz telemetry stream
 
         /// <summary>
-        /// Instantiates the network input proxy with decoupled local input and network dependencies.
+        /// Synchronized shot charge power received from remote opponent during opponent's turn.
+        /// </summary>
+        public float RemotePower { get; private set; }
+
+        /// <summary>
+        /// Instantiates the network input proxy with decoupled local input, network dependencies, and cue reset delegate.
         /// </summary>
         /// <param name="localInputProvider">Local hardware peripheral input provider.</param>
         /// <param name="networkService">Active peer network session supervisor.</param>
         /// <param name="activePlayerIdProvider">Delegate returning the current active player ID (1 or 2).</param>
+        /// <param name="onForceResetCue">Delegate invoked to forcefully reset cue aim and charge state upon shot release.</param>
         public NetworkInputProvider(
             IInputProvider localInputProvider,
             INetworkService networkService,
-            Func<int> activePlayerIdProvider)
+            Func<int> activePlayerIdProvider,
+            Action onForceResetCue)
         {
             _localInputProvider = localInputProvider ?? throw new ArgumentNullException(nameof(localInputProvider));
             _networkService = networkService ?? throw new ArgumentNullException(nameof(networkService));
             _activePlayerIdProvider = activePlayerIdProvider ?? throw new ArgumentNullException(nameof(activePlayerIdProvider));
+            _onForceResetCue = onForceResetCue ?? throw new ArgumentNullException(nameof(onForceResetCue));
 
             // Hook inbound network packet listeners.
             _networkService.OnAimSyncReceived += HandleRemoteAimSync;
@@ -105,13 +114,26 @@ namespace BilliardsGame.Network.Input
         }
 
         /// <summary>
+        /// Clears all residual simulated remote click states, preventing stuck mouse down or phantom releases.
+        /// </summary>
+        public void ClearRemoteInputStates()
+        {
+            RemotePower = 0f;
+            _remotePressed = false;
+            _remoteDown = false;
+            _remoteReleased = false;
+        }
+
+        /// <summary>
         /// Processes frame updates, clearing one-shot remote trigger flags and broadcasting local telemetry when applicable.
         /// </summary>
         /// <param name="deltaTime">Elapsed frame duration in seconds.</param>
         /// <param name="cueDirection">Current cue aiming direction vector.</param>
         /// <param name="power">Current cue charging power scalar.</param>
         /// <param name="isCharging">Whether local participant is charging shot.</param>
-        public void Update(float deltaTime, Vector2 cueDirection, float power, bool isCharging)
+        /// <param name="isOverheated">Whether the cue charge is currently in an overheated penalty state.</param>
+        /// <param name="canShoot">Whether the game is currently in an aiming/charging state eligible to execute a shot.</param>
+        public void Update(float deltaTime, Vector2 cueDirection, float power, bool isCharging, bool isOverheated = false, bool canShoot = true)
         {
             // Clear one-shot edge-triggered remote states.
             if (_remotePressed) _remotePressed = false;
@@ -120,12 +142,24 @@ namespace BilliardsGame.Network.Input
             // In online session during local turn, stream telemetry to remote peer.
             if (_networkService.IsConnected && IsMyTurn)
             {
-                // Detect local shot release trigger and broadcast shot execution packet.
-                if (_localInputProvider.WasLeftMouseReleased && power > 0f)
+                // Detect local shot release trigger and broadcast shot execution packet ONLY from Client to Host.
+                // On Authoritative Host, strokes are executed directly by GameManager domain logic locally;
+                // Host never dispatches ShotExecution nor wipes cue charge before GameManager consumes it.
+                if (!_networkService.IsHost && _localInputProvider.WasLeftMouseReleased)
                 {
-                    var impulse = cueDirection * (power * 500f);
-                    var shotPacket = new ShotExecutionPacket(impulse.X, impulse.Y, cueDirection.X, cueDirection.Y, power);
-                    _networkService.SendPacket(NetworkPacketType.ShotExecution, shotPacket);
+                    if (isOverheated)
+                    {
+                        // Overheat penalty: cancel strike without dispatching shot.
+                        // Preserve cooling animation; cue controller will smoothly decay power back to 0.0.
+                    }
+                    else if (canShoot && power > 0.02f)
+                    {
+                        var impulse = cueDirection * (power * 500f);
+                        var shotPacket = new ShotExecutionPacket(impulse.X, impulse.Y, cueDirection.X, cueDirection.Y, power);
+                        _networkService.SendPacket(NetworkPacketType.ShotExecution, shotPacket);
+                        // Immediately reset local cue charge and clear power after dispatching shot
+                        _onForceResetCue?.Invoke();
+                    }
                 }
 
                 _aimSyncTimer += deltaTime;
@@ -168,6 +202,7 @@ namespace BilliardsGame.Network.Input
         {
             if (!IsMyTurn)
             {
+                RemotePower = packet.Power;
                 _remoteMousePosition = new Vector2(packet.MouseWorldX, packet.MouseWorldY);
                 if (packet.IsCharging && !_remoteDown)
                 {
@@ -195,14 +230,17 @@ namespace BilliardsGame.Network.Input
 
         /// <summary>
         /// Ingests remote shot execution trigger applying simulated click release to launch the stroke.
+        /// Immediately clears remote mouse down flags and invokes cue reset to eliminate stuck cue renderings.
         /// </summary>
         /// <param name="packet">Shot impulse execution contract.</param>
         private void HandleRemoteShotExecution(ShotExecutionPacket packet)
         {
             if (!IsMyTurn)
             {
+                RemotePower = 0f;
                 _remoteDown = false;
                 _remoteReleased = true;
+                _onForceResetCue?.Invoke();
             }
         }
     }
